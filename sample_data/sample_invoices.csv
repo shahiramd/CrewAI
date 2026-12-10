@@ -1,0 +1,6 @@
+﻿invoice_id,customer_name,customer_email,amount,currency,issue_date,due_date,payment_status,last_reminded_at
+INV-201,Kaveri Retail Pvt Ltd,accounts@kaveriretail.example.com,24500.0,INR,2026-11-04,2026-12-04,Unpaid,
+INV-202,Deccan Cloud Systems,billing@deccancloud.example.com,68000.0,INR,2026-10-15,2026-11-16,Unpaid,2026-11-20
+INV-203,Malnad Foods,ap@malnadfoods.example.com,12000.0,INR,2026-10-29,2026-11-29,Unpaid,2026-12-07
+INV-204,Cauvery Logistics,finance@cauverylog.example.com,15000.0,INR,2026-11-10,2026-12-20,Unpaid,
+INV-205,Bad Row Inc,not-an-email,-500.0,INR,2026-11-01,2026-11-15,Unpaid,
