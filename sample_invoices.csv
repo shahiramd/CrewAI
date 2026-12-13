@@ -1,0 +1,9 @@
+invoice_no,client,email,total,due date,status
+INV-1001,Kaveri Textiles Pvt Ltd,accounts@kaveritextiles.in,45000.00,2026-12-09,Unpaid
+INV-1002,Deccan Cloud Systems,billing@deccancloud.io,"₹1,28,500.50",2026-11-29,Unpaid
+INV-1003,Nandi Logistics Corp,finance@nandilogistics.com,215000.00,2026-11-11,Unpaid
+INV-1004,Malnad Agro Foods,payables@malnadfoods.in,32000.00,2026-12-25,Unpaid
+INV-1005,Sharavathi Retail Hub,ap@sharavathiretail.com,64000.00,2026-11-20,Paid
+INV-1006,Broken Email Studio,not-an-email-address,18500.00,2026-12-01,Unpaid
+INV-1007,Negative Amount Traders,billing@negativetraders.in,-9500.00,2026-12-05,Unpaid
+INV-1008,Bad Date Enterprises,ap@baddate.in,27000.00,31/02/2026,Unpaid
