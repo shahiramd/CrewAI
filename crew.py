@@ -20,7 +20,7 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-DEFAULT_GROQ_MODEL = os.getenv("GROQ_MODEL", "groq/openai/gpt-oss-120b")
+DEFAULT_GROQ_MODEL = os.getenv("GROQ_MODEL", "groq/openai/gpt-oss-20b")
 
 
 def _load_member1_hooks(use_mock: bool = False):
@@ -124,12 +124,19 @@ def _load_member1_hooks(use_mock: bool = False):
         inv_id = str(draft["invoice_id"]).strip()
         if has_pending_draft(inv_id):
             return 0
+        tone_val = str(draft.get("tone_level") or draft.get("tone") or "Follow-Up").strip()
+        subj_val = str(draft.get("draft_subject") or draft.get("subject") or f"Payment Reminder: Invoice {inv_id}").strip()
+        body_val = str(draft.get("draft_body") or draft.get("body") or "").strip()
         payload = {
             "invoice_id": inv_id,
-            "draft_subject": draft["draft_subject"],
-            "draft_body": draft["draft_body"],
-            "tone": draft["tone"],
-            "days_overdue": int(draft["days_overdue"]),
+            "customer_name": str(draft.get("customer_name") or "").strip(),
+            "customer_email": str(draft.get("customer_email") or "").strip(),
+            "subject": subj_val,
+            "draft_subject": subj_val,
+            "draft_body": body_val,
+            "tone": tone_val,
+            "tone_level": tone_val,
+            "days_overdue": int(draft.get("days_overdue") or 0),
             "approval_status": "Pending",
         }
         return int(save_pending_draft(payload))
@@ -144,7 +151,7 @@ def _build_llm(provider: str = "groq", model: str | None = None) -> LLM:
         if not api_key:
             raise EnvironmentError("GROQ_API_KEY is not set in environment or .env.")
         model_name = chosen_model if chosen_model.startswith("groq/") else f"groq/{chosen_model}"
-        return LLM(model=model_name, api_key=api_key, temperature=0.2)
+        return LLM(max_retries=0, timeout=30, model=model_name, api_key=api_key, temperature=0.2)
 
     return LLM(model=chosen_model, temperature=0.2)
 
@@ -203,8 +210,12 @@ def create_crew_tools(use_mock: bool = False, default_cooldown: int = 7):
         if tone_val not in {"Polite", "Firm", "Urgent"}:
             tone_val = "Polite"
 
-        clean_subject = " ".join(str(draft_subject).split())
-        clean_body = str(draft_body).strip()
+        def _normalize_text(val: str) -> str:
+            s = str(val).replace("\u202f", " ").replace("\u00a0", " ").replace("\u2013", "-")
+            return s
+
+        clean_subject = " ".join(_normalize_text(draft_subject).split())
+        clean_body = _normalize_text(draft_body).strip()
 
         draft_id = int(
             save_draft_fn(
@@ -241,19 +252,48 @@ def create_crew_tools(use_mock: bool = False, default_cooldown: int = 7):
     )
 
 
+def _fallback_email(inv_id: str, cust_name: str, tone: str, days_ov: int, amount: Any, due: str) -> tuple[str, str]:
+    """Deterministic tone-calibrated email text (used when the LLM path is skipped or fails)."""
+    try:
+        amt = f"{float(amount):,.2f}"
+    except (TypeError, ValueError):
+        amt = str(amount)
+    if tone == "Urgent":
+        subject = f"URGENT: Invoice {inv_id} is {days_ov} days overdue"
+        lead = (f"Invoice {inv_id} for {amt} (due {due}) is now {days_ov} days overdue "
+                f"and requires your immediate attention.")
+    elif tone == "Firm":
+        subject = f"Payment Reminder: Invoice {inv_id} is overdue"
+        lead = f"Invoice {inv_id} for {amt} was due on {due} and is now {days_ov} days overdue."
+    else:
+        subject = f"Friendly Reminder: Invoice {inv_id}"
+        lead = f"This is a gentle reminder that invoice {inv_id} for {amt} was due on {due}."
+    body = (
+        f"Hello {cust_name},\n\n{lead}\n\n"
+        "Please share a payment update or remit payment at your earliest convenience.\n\n"
+        "Thank you,\nAccounts Receivable"
+    )
+    return subject, body
+
+
 def run_receivables_crew(
     file_path: str = "",
     cooldown_days: int = 7,
     provider: str = "groq",
     model: str | None = None,
     use_mock: bool = False,
+    use_llm: bool = True,
 ) -> dict[str, Any]:
     """
-    Execute the 4-agent receivables follow-up pipeline sequentially.
-    Returns structured status, draft counts, draft IDs, and final summary text.
+    Execute the receivables follow-up pipeline.
+
+    Viva note: validation, overdue maths, cooldown and DB writes are deterministic Python.
+    The LLM crew only adds wording/summaries, so if it is skipped (`use_llm=False` or env
+    SKIP_CREW_LLM=1) or fails (rate limit, 'Tool choice is none'), a deterministic fallback
+    still persists every eligible draft as 'Pending'. Nothing is ever auto-sent.
     """
+    skip_llm = (not use_llm) or os.getenv("SKIP_CREW_LLM", "").strip() in {"1", "true", "True"}
     try:
-        llm = _build_llm(provider=provider, model=model)
         (
             validation_tool,
             overdue_tool,
@@ -261,96 +301,154 @@ def run_receivables_crew(
             created_draft_ids,
         ) = create_crew_tools(use_mock=use_mock, default_cooldown=int(cooldown_days))
 
-        validation_analyst = Agent(
-            role="Validation Analyst",
-            goal="Summarize valid/invalid invoice counts and reasons.",
-            backstory="Report exact validation counts from tool output.",
-            tools=[validation_tool],
-            llm=llm,
-            verbose=False,
-            allow_delegation=False,
-        )
+        final_text = ""
 
-        triage_specialist = Agent(
-            role="Triage Specialist",
-            goal=(
-                "Report eligible overdue invoices and skipped cooldown invoices using only "
-                "precomputed values from the eligible overdue invoices tool."
-            ),
-            backstory="Use deterministic tool fields; do not compute dates.",
-            tools=[overdue_tool],
-            llm=llm,
-            verbose=False,
-            allow_delegation=False,
-        )
+        if skip_llm:
+            # Deterministic ingest so the invoices table is current before triage.
+            validate_fn, _, _ = _load_member1_hooks(use_mock=use_mock)
+            summary = validate_fn(file_path)
+            final_text = f"LLM crew skipped (deterministic mode). Validation summary: {json.dumps(summary, default=str)}"
+        else:
+            llm = _build_llm(provider=provider, model=model)
 
-        ops_reporter = Agent(
-            role="Operations Reporter",
-            goal=(
-                "Produce a concise operations summary of eligible drafts to be queued for "
-                "human review and skipped invoices, never claiming emails are auto-sent."
-            ),
-            backstory="Keep summaries brief; focus on human draft review.",
-            llm=llm,
-            verbose=False,
-            allow_delegation=False,
-        )
+            validation_analyst = Agent(
+                role="Validation Analyst",
+                goal="Summarize valid/invalid invoice counts and reasons.",
+                backstory="Report exact validation counts from tool output.",
+                tools=[validation_tool],
+                llm=llm,
+                verbose=False,
+                allow_delegation=False,
+            )
 
-        collections_copywriter = Agent(
-            role="Collections Copywriter",
-            goal=(
-                "Draft tailored reminder emails matching each eligible invoice's assigned tone "
-                "and save each one once as 'Pending' for human approval."
-            ),
-            backstory="Draft matching tone and save as Pending for review.",
-            tools=[save_draft_tool],
-            llm=llm,
-            verbose=False,
-            allow_delegation=False,
-        )
+            triage_specialist = Agent(
+                role="Triage Specialist",
+                goal=(
+                    "Report eligible overdue invoices and skipped cooldown invoices using only "
+                    "precomputed values from the eligible overdue invoices tool."
+                ),
+                backstory="Use deterministic tool fields; do not compute dates.",
+                tools=[overdue_tool],
+                llm=llm,
+                verbose=False,
+                allow_delegation=False,
+            )
 
-        source_desc = file_path if file_path else "existing database records"
-        t1 = Task(
-            description=f"Call `invoice_validation_summary_tool(file_path='{file_path}')`. Report valid/invalid counts and reasons.",
-            expected_output="Brief validation summary.",
-            agent=validation_analyst,
-        )
+            ops_reporter = Agent(
+                role="Operations Reporter",
+                goal=(
+                    "Produce a concise operations summary of eligible drafts to be queued for "
+                    "human review and skipped invoices, never claiming emails are auto-sent."
+                ),
+                backstory="Keep summaries brief; focus on human draft review.",
+                llm=llm,
+                verbose=False,
+                allow_delegation=False,
+            )
 
-        t2 = Task(
-            description=f"Call `eligible_overdue_invoices_tool(cooldown_days={int(cooldown_days)})`. List eligible (id, customer, amount, currency, days_overdue, tone) and skipped (id, skip_reason).",
-            expected_output="Eligible and skipped invoice list.",
-            agent=triage_specialist,
-            context=[t1],
-        )
+            collections_copywriter = Agent(
+                role="Collections Copywriter",
+                goal=(
+                    "Draft tailored reminder emails matching each eligible invoice's assigned tone "
+                    "and save each one once as 'Pending' for human approval."
+                ),
+                backstory="Draft matching tone and save as Pending for review.",
+                tools=[save_draft_tool],
+                llm=llm,
+                verbose=False,
+                allow_delegation=False,
+            )
 
-        t3 = Task(
-            description="Short ops summary of counts, eligible items for human review, and skipped items. Never claim auto-sending.",
-            expected_output="Short human-review summary.",
-            agent=ops_reporter,
-            context=[t1, t2],
-        )
+            t1 = Task(
+                description=f"Call `invoice_validation_summary_tool(file_path='{file_path}')`. Report valid/invalid counts and reasons.",
+                expected_output="Brief validation summary.",
+                agent=validation_analyst,
+            )
 
-        t4 = Task(
-            description="For each eligible invoice, call `save_pending_reminder_draft_tool` once with `invoice_id`, `draft_subject`, and `draft_body` (plain text with ID, amount, due date, payment info; no backticks). If none eligible, report 0 drafts. Summarize Pending drafts for review.",
-            expected_output="Summary of Pending drafts saved.",
-            agent=collections_copywriter,
-            context=[t2, t3],
-        )
+            t2 = Task(
+                description=f"Call `eligible_overdue_invoices_tool(cooldown_days={int(cooldown_days)})`. List eligible (id, customer, amount, currency, days_overdue, tone) and skipped (id, skip_reason).",
+                expected_output="Eligible and skipped invoice list.",
+                agent=triage_specialist,
+                context=[t1],
+            )
 
-        crew = Crew(
-            agents=[validation_analyst, triage_specialist, ops_reporter, collections_copywriter],
-            tasks=[t1, t2, t3, t4],
-            process=Process.sequential,
-            verbose=False,
-        )
+            t3 = Task(
+                description="Short ops summary of counts, eligible items for human review, and skipped items. Never claim auto-sending.",
+                expected_output="Short human-review summary.",
+                agent=ops_reporter,
+                context=[t1, t2],
+            )
 
-        result = crew.kickoff()
-        final_text = getattr(result, "raw", None) or str(result)
+            t4 = Task(
+                description=(
+                    "Do NOT write drafts in text without saving them. For EVERY eligible invoice from triage, "
+                    "you MUST invoke the tool `save_pending_reminder_draft_tool` once with `invoice_id`, "
+                    "`draft_subject`, and `draft_body` (plain text with ID, amount, due date, and payment "
+                    "instructions; no markdown backticks). Only after calling `save_pending_reminder_draft_tool` "
+                    "for each eligible invoice (or if zero are eligible), write a brief summary of the Pending "
+                    "drafts saved for human review."
+                ),
+                expected_output="Confirmation after invoking save_pending_reminder_draft_tool for each eligible invoice.",
+                agent=collections_copywriter,
+                context=[t2, t3],
+            )
+
+            crew = Crew(
+                agents=[validation_analyst, triage_specialist, ops_reporter, collections_copywriter],
+                tasks=[t1, t2, t3, t4],
+                process=Process.sequential,
+                verbose=False,
+            )
+
+            try:
+                result = crew.kickoff()
+                final_text = getattr(result, "raw", None) or str(result)
+            except Exception as kick_exc:
+                final_text = f"Crew kickoff fallback triggered due to: {kick_exc}"
+
+        # Safety net: persist anything the agents did not save. `fallback_overdue_fn` already
+        # excludes invoices that have a Pending draft, so this never creates duplicates.
+        seen_invoices: set[str] = set()
+        _, fallback_overdue_fn, fallback_save_fn = _load_member1_hooks(use_mock=use_mock)
+        eligible_items = fallback_overdue_fn(int(cooldown_days)) or []
+        for item in eligible_items:
+            if not isinstance(item, dict) or not item.get("eligible_for_reminder", True):
+                continue
+            inv_id = str(item.get("invoice_id") or "").strip()
+            if not inv_id or inv_id in seen_invoices:
+                continue
+            days_ov = int(item.get("days_overdue") or 0)
+            tone = str(item.get("tone_level") or item.get("tone") or "Polite").strip()
+            if tone not in {"Polite", "Firm", "Urgent"}:
+                tone = "Polite"
+            subject, body = _fallback_email(
+                inv_id,
+                str(item.get("customer_name") or "Customer").strip(),
+                tone,
+                days_ov,
+                item.get("amount"),
+                str(item.get("due_date") or ""),
+            )
+            saved_id = fallback_save_fn(
+                {
+                    "invoice_id": inv_id,
+                    "customer_name": item.get("customer_name", ""),
+                    "customer_email": item.get("customer_email", ""),
+                    "days_overdue": days_ov,
+                    "tone_level": tone,
+                    "subject": subject,
+                    "draft_body": body,
+                }
+            )
+            seen_invoices.add(inv_id)
+            if saved_id and int(saved_id) > 0 and int(saved_id) not in created_draft_ids:
+                created_draft_ids.append(int(saved_id))
 
         return {
             "status": "ok",
             "file_path": file_path,
             "cooldown_days": int(cooldown_days),
+            "llm_used": not skip_llm,
             "drafts_created": len(created_draft_ids),
             "draft_ids": created_draft_ids,
             "final_agent_output": final_text,
@@ -374,7 +472,8 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--cooldown", dest="cooldown_days", type=int, default=7, help="Cooldown window in days.")
     parser.add_argument("--provider", dest="provider", default="groq", help="LLM provider (default: groq).")
     parser.add_argument("--model", dest="model", default=None, help="Optional model override.")
-    parser.add_argument("--mock", dest="use_mock", action="store_true", help="Run with built-in mock hooks.")
+    parser.add_argument("--mock", dest="use_mock", action="store_true", help="Run with built-in mock hooks (in-memory, writes NOTHING to receivables.db).")
+    parser.add_argument("--no-llm", dest="no_llm", action="store_true", help="Skip CrewAI/Groq; deterministic run that still saves Pending drafts.")
     return parser.parse_args()
 
 
@@ -386,5 +485,6 @@ if __name__ == "__main__":
         provider=args.provider,
         model=args.model,
         use_mock=args.use_mock,
+        use_llm=not args.no_llm,
     )
     print(json.dumps(output, indent=2))
