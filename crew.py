@@ -1,4 +1,4 @@
-﻿"""
+"""
 crew.py (Member 2 — CrewAI Orchestration & LLM Drafting Engine)
 Runs a 4-agent sequential pipeline over Member 1's validation, overdue-triage,
 and draft-persistence hooks, enforcing Human-in-the-Loop ('Pending') drafts.
@@ -23,7 +23,20 @@ load_dotenv()
 DEFAULT_GROQ_MODEL = os.getenv("GROQ_MODEL", "groq/openai/gpt-oss-20b")
 
 
-def _load_member1_hooks(use_mock: bool = False):
+def resolve_db_path(db_path: str | None = None) -> str:
+    """
+    Pick the SQLite file. Defaults to the SAME file app.py uses, so drafts saved by the crew
+    show up in the Streamlit 'Review & send' page: practice mode (DRY_RUN unset/true) ->
+    demo.db, live mode (DRY_RUN=false) -> receivables.db. Override with --db or DB_PATH.
+    """
+    if db_path:
+        return db_path
+    if os.getenv("DB_PATH", "").strip():
+        return os.getenv("DB_PATH").strip()
+    return "receivables.db" if os.getenv("DRY_RUN", "true").strip().lower() == "false" else "demo.db"
+
+
+def _load_member1_hooks(use_mock: bool = False, db_path: str = "receivables.db"):
     """
     Loads (run_file_validation_summary, get_eligible_overdue_invoices, save_reminder_draft).
     Uses local `tools.py` and `database.py` by default, or an in-memory mock if `use_mock=True`.
@@ -89,27 +102,27 @@ def _load_member1_hooks(use_mock: bool = False):
 
         return mock_validate, mock_overdue, mock_save_draft
 
-    from database import init_db, save_pending_draft
+    # has_pending_draft lives in database.py in every team version; tools.py may not re-export it.
+    from database import has_pending_draft, init_db, save_pending_draft
     from tools import (
         get_actionable_overdue_invoices,
-        has_pending_draft,
         ingest_and_validate_file,
     )
 
     def adapted_validate(file_path: str = "") -> dict[str, Any]:
-        init_db()
+        init_db(db_path)
         if not file_path:
             return {"status": "no_file_provided", "valid_count": 0, "invalid_count": 0}
-        return ingest_and_validate_file(file_path=file_path)
+        return ingest_and_validate_file(file_path=file_path, db_path=db_path)
 
     def adapted_overdue(cooldown_days: int = 7) -> list[dict[str, Any]]:
-        init_db()
-        rows = get_actionable_overdue_invoices(cooldown_days=int(cooldown_days))
+        init_db(db_path)
+        rows = get_actionable_overdue_invoices(cooldown_days=int(cooldown_days), db_path=db_path)
         enriched: list[dict[str, Any]] = []
         for row in rows:
             item = dict(row)
             inv_id = str(item.get("invoice_id", "")).strip()
-            already_pending = bool(inv_id and has_pending_draft(inv_id))
+            already_pending = bool(inv_id and has_pending_draft(inv_id, db_path=db_path))
             item["has_existing_pending_draft"] = already_pending
             if already_pending:
                 item["eligible_for_reminder"] = False
@@ -120,9 +133,9 @@ def _load_member1_hooks(use_mock: bool = False):
         return enriched
 
     def adapted_save_draft(draft: dict[str, Any]) -> int:
-        init_db()
+        init_db(db_path)
         inv_id = str(draft["invoice_id"]).strip()
-        if has_pending_draft(inv_id):
+        if has_pending_draft(inv_id, db_path=db_path):
             return 0
         tone_val = str(draft.get("tone_level") or draft.get("tone") or "Follow-Up").strip()
         subj_val = str(draft.get("draft_subject") or draft.get("subject") or f"Payment Reminder: Invoice {inv_id}").strip()
@@ -139,7 +152,7 @@ def _load_member1_hooks(use_mock: bool = False):
             "days_overdue": int(draft.get("days_overdue") or 0),
             "approval_status": "Pending",
         }
-        return int(save_pending_draft(payload))
+        return int(save_pending_draft(payload, db_path=db_path))
 
     return adapted_validate, adapted_overdue, adapted_save_draft
 
@@ -156,17 +169,24 @@ def _build_llm(provider: str = "groq", model: str | None = None) -> LLM:
     return LLM(model=chosen_model, temperature=0.2)
 
 
-def create_crew_tools(use_mock: bool = False, default_cooldown: int = 7):
+def create_crew_tools(
+    use_mock: bool = False,
+    default_cooldown: int = 7,
+    preloaded_validation: dict[str, Any] | None = None,
+    db_path: str = "receivables.db",
+):
     """Create CrewAI tool functions bound to validation, overdue-triage, and draft-save hooks."""
-    validate_fn, overdue_fn, save_draft_fn = _load_member1_hooks(use_mock=use_mock)
+    validate_fn, overdue_fn, save_draft_fn = _load_member1_hooks(use_mock=use_mock, db_path=db_path)
     created_draft_ids: list[int] = []
     saved_by_invoice: dict[str, int] = {}
 
     @tool("Invoice Validation Summary Tool")
     def invoice_validation_summary_tool(file_path: str = "") -> str:
         """Return validation counts and details for valid and invalid invoice rows."""
-        result = validate_fn(file_path)
-        return json.dumps(result, indent=2)
+        # Ingestion already happened deterministically before the crew started; return that
+        # summary instead of re-ingesting (avoids duplicate validation_errors rows).
+        result = preloaded_validation if preloaded_validation is not None else validate_fn(file_path)
+        return json.dumps(result, indent=2, default=str)
 
     @tool("Eligible Overdue Invoices Tool")
     def eligible_overdue_invoices_tool(cooldown_days: int = default_cooldown) -> str:
@@ -199,10 +219,10 @@ def create_crew_tools(use_mock: bool = False, default_cooldown: int = 7):
         days_val = 0
         try:
             from tools import get_actionable_overdue_invoices
-            for row in get_actionable_overdue_invoices(cooldown_days=int(default_cooldown)):
+            for row in get_actionable_overdue_invoices(cooldown_days=int(default_cooldown), db_path=db_path):
                 if str(row.get("invoice_id", "")).strip() == clean_id:
-                    tone_val = str(row.get("tone_level") or row.get("tone") or "Polite").strip().capitalize()
                     days_val = int(row.get("days_overdue", 0))
+                    tone_val = _resolve_tone(row, days_val)
                     break
         except Exception:
             pass
@@ -252,6 +272,15 @@ def create_crew_tools(use_mock: bool = False, default_cooldown: int = 7):
     )
 
 
+def _resolve_tone(item: dict[str, Any], days_overdue: int) -> str:
+    """Tone from whichever key the data layer provides; else derive it with the team's bands."""
+    for key in ("tone_level", "suggested_tone", "tone"):
+        val = str(item.get(key) or "").strip().capitalize()
+        if val in {"Polite", "Firm", "Urgent"}:
+            return val
+    return "Polite" if days_overdue <= 7 else ("Firm" if days_overdue <= 21 else "Urgent")
+
+
 def _fallback_email(inv_id: str, cust_name: str, tone: str, days_ov: int, amount: Any, due: str) -> tuple[str, str]:
     """Deterministic tone-calibrated email text (used when the LLM path is skipped or fails)."""
     try:
@@ -283,6 +312,7 @@ def run_receivables_crew(
     model: str | None = None,
     use_mock: bool = False,
     use_llm: bool = True,
+    db_path: str | None = None,
 ) -> dict[str, Any]:
     """
     Execute the receivables follow-up pipeline.
@@ -292,22 +322,30 @@ def run_receivables_crew(
     SKIP_CREW_LLM=1) or fails (rate limit, 'Tool choice is none'), a deterministic fallback
     still persists every eligible draft as 'Pending'. Nothing is ever auto-sent.
     """
+    db_path = resolve_db_path(db_path)
     skip_llm = (not use_llm) or os.getenv("SKIP_CREW_LLM", "").strip() in {"1", "true", "True"}
     try:
+        # Step 0 (deterministic, no LLM): validate + ingest the file so the invoices table is
+        # current BEFORE any agent runs. This is why a Groq outage can never block drafting.
+        ingest_fn, _, _ = _load_member1_hooks(use_mock=use_mock, db_path=db_path)
+        validation_summary = ingest_fn(file_path)
+
         (
             validation_tool,
             overdue_tool,
             save_draft_tool,
             created_draft_ids,
-        ) = create_crew_tools(use_mock=use_mock, default_cooldown=int(cooldown_days))
+        ) = create_crew_tools(
+            use_mock=use_mock,
+            default_cooldown=int(cooldown_days),
+            preloaded_validation=validation_summary,
+            db_path=db_path,
+        )
 
         final_text = ""
 
         if skip_llm:
-            # Deterministic ingest so the invoices table is current before triage.
-            validate_fn, _, _ = _load_member1_hooks(use_mock=use_mock)
-            summary = validate_fn(file_path)
-            final_text = f"LLM crew skipped (deterministic mode). Validation summary: {json.dumps(summary, default=str)}"
+            final_text = f"LLM crew skipped (deterministic mode). Validation summary: {json.dumps(validation_summary, default=str)}"
         else:
             llm = _build_llm(provider=provider, model=model)
 
@@ -409,7 +447,7 @@ def run_receivables_crew(
         # Safety net: persist anything the agents did not save. `fallback_overdue_fn` already
         # excludes invoices that have a Pending draft, so this never creates duplicates.
         seen_invoices: set[str] = set()
-        _, fallback_overdue_fn, fallback_save_fn = _load_member1_hooks(use_mock=use_mock)
+        _, fallback_overdue_fn, fallback_save_fn = _load_member1_hooks(use_mock=use_mock, db_path=db_path)
         eligible_items = fallback_overdue_fn(int(cooldown_days)) or []
         for item in eligible_items:
             if not isinstance(item, dict) or not item.get("eligible_for_reminder", True):
@@ -418,9 +456,7 @@ def run_receivables_crew(
             if not inv_id or inv_id in seen_invoices:
                 continue
             days_ov = int(item.get("days_overdue") or 0)
-            tone = str(item.get("tone_level") or item.get("tone") or "Polite").strip()
-            if tone not in {"Polite", "Firm", "Urgent"}:
-                tone = "Polite"
+            tone = _resolve_tone(item, days_ov)
             subject, body = _fallback_email(
                 inv_id,
                 str(item.get("customer_name") or "Customer").strip(),
@@ -449,6 +485,7 @@ def run_receivables_crew(
             "file_path": file_path,
             "cooldown_days": int(cooldown_days),
             "llm_used": not skip_llm,
+            "db_path": db_path,
             "drafts_created": len(created_draft_ids),
             "draft_ids": created_draft_ids,
             "final_agent_output": final_text,
@@ -473,6 +510,7 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--provider", dest="provider", default="groq", help="LLM provider (default: groq).")
     parser.add_argument("--model", dest="model", default=None, help="Optional model override.")
     parser.add_argument("--mock", dest="use_mock", action="store_true", help="Run with built-in mock hooks (in-memory, writes NOTHING to receivables.db).")
+    parser.add_argument("--db", dest="db_path", default=None, help="SQLite file (default: same one app.py uses: demo.db in practice mode, receivables.db when DRY_RUN=false).")
     parser.add_argument("--no-llm", dest="no_llm", action="store_true", help="Skip CrewAI/Groq; deterministic run that still saves Pending drafts.")
     return parser.parse_args()
 
@@ -486,5 +524,6 @@ if __name__ == "__main__":
         model=args.model,
         use_mock=args.use_mock,
         use_llm=not args.no_llm,
+        db_path=args.db_path,
     )
     print(json.dumps(output, indent=2))
